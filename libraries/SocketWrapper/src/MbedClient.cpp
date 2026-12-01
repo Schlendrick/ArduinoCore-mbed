@@ -14,36 +14,44 @@ uint8_t arduino::MbedClient::status() {
 }
 
 
+// Patched (custom-firmware, base: framework-arduino-mbed 4.4.1, see custom-firmware/README.md):
+// - The original looped with yield() as long as recv() returned WOULD_BLOCK: every open
+//   connection kept one thread spinning (thousands of lwip MBED_WARNINGs per second and all free
+//   CPU time). Now the thread waits for the sigio signal (getStatus) or at most 100 ms.
+// - Buffer full: short sleep instead of spinning (the application reading the buffer sends no signal).
+// - Receive error: the mutex was still locked on "goto cleanup", so a later stop() from the
+//   application blocked forever (watchdog). Now unlocked first.
 void arduino::MbedClient::readSocket() {
   uint8_t data[SOCKET_BUFFER_SIZE];
 
   while (sock != nullptr) {
     event->wait_any(0xFF, 100);
-    int ret = NSAPI_ERROR_WOULD_BLOCK;
-    do {
+    while (true) {
       mutex->lock();
-      if (sock != nullptr && rxBuffer.availableForStore() == 0) {
+      if (sock == nullptr) {
         mutex->unlock();
-        yield();
-        continue;
-      } else if (sock == nullptr) {
         goto cleanup;
       }
-      ret = sock->recv(data, rxBuffer.availableForStore());
+      if (rxBuffer.availableForStore() == 0) {
+        mutex->unlock();
+        rtos::ThisThread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      int ret = sock->recv(data, rxBuffer.availableForStore());
       if (ret < 0 && ret != NSAPI_ERROR_WOULD_BLOCK) {
+        mutex->unlock();
         goto cleanup;
       }
       if (ret == NSAPI_ERROR_WOULD_BLOCK || ret == 0) {
-        yield();
         mutex->unlock();
-        continue;
+        break; // nothing (more) to read: wait for the next signal
       }
       for (int i = 0; i < ret; i++) {
         rxBuffer.store_char(data[i]);
       }
       mutex->unlock();
       _status = true;
-    } while (ret == NSAPI_ERROR_WOULD_BLOCK || ret > 0);
+    }
   }
 cleanup:
   _status = false;
@@ -273,6 +281,9 @@ void arduino::MbedClient::stop() {
     mutex->unlock();
   }
   if (reader_th != nullptr) {
+    if (event != nullptr) {
+      event->set(1); // wake the reader (waits up to 100 ms for a signal) so join() returns at once
+    }
     reader_th->join();
     delete reader_th;
     reader_th = nullptr;
